@@ -28,6 +28,8 @@ export async function GET() {
         comment_pending,
         unknown_reason,
         error_message,
+        thumbnail_status,
+        thumbnail_error,
         events:publish_events(id, step, status, at, request_summary, response_summary)
       )
     `)

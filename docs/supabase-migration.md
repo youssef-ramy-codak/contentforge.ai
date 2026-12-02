@@ -13,8 +13,8 @@ the bootstrap history, starting with `20260717000000_init_schema.sql`.
 - The signed-in Supabase dashboard shows project `ubtosyddseunsqfufzzs` as
   Healthy in Frankfurt (`eu-central-1`). The dashboard's last applied migration
   is `publishing_reliability`. The local migrations
-  `20261202000002_youtube_publish_safety.sql` and
-  `20261202000003_social_publish_platforms.sql` are still pending. `supabase
+  `20261202000002_youtube_publish_safety.sql` through
+  `20261202000005_publishing_video_thumbnails.sql` are still pending. `supabase
   projects list` confirms the CLI has no access token, and no local project link
   exists. A direct-URL `db push --dry-run` could not reach the Postgres host:
   DNS returns only an IPv6 address for the direct endpoint, which this runtime
@@ -84,9 +84,10 @@ constraints are the SQL-defined ones.
 | `usage_counters` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `user_id uuid NOT NULL`; `period_start date NOT NULL`; `generations_count integer NOT NULL DEFAULT 0`; `title_suggestions_count integer NOT NULL DEFAULT 0` | user FK cascades; unique `(user_id, period_start)`; generation and title usage |
 | `platform_connections` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `user_id uuid NOT NULL`; `platform text NOT NULL`; `platform_account_id text NOT NULL`; `platform_account_name text?`; `platform_account_avatar_url text?`; `access_token_encrypted text NOT NULL`; `refresh_token_encrypted text?`; `token_expires_at timestamptz?`; `scopes text[]?`; `status text NOT NULL DEFAULT 'active'`; `last_error text?`; `created_at timestamptz NOT NULL DEFAULT now()`; `updated_at timestamptz NOT NULL DEFAULT now()` | user FK cascades; unique `(user_id, platform, platform_account_id)`; OAuth and posting |
 | `publishing_posts` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `user_id uuid NOT NULL`; `media_url text?`; `media_type text?`; `base_caption text?`; `status text NOT NULL DEFAULT 'draft'`; `scheduled_at timestamptz?`; `created_at timestamptz NOT NULL DEFAULT now()`; `updated_at timestamptz NOT NULL DEFAULT now()`; `first_comment_text text?` | user FK cascades; `media_url` accepts the direct HTTPS or public Storage URL consumed by existing publisher; schedule/history |
-| `post_platform_targets` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `post_id uuid NOT NULL`; `connection_id uuid NOT NULL`; `platform text NOT NULL`; `custom_caption text?`; `status text NOT NULL DEFAULT 'pending'`; `platform_post_id text?`; `platform_post_url text?`; `error_message text?`; `retry_count integer NOT NULL DEFAULT 0`; `published_at timestamptz?`; `created_at timestamptz NOT NULL DEFAULT now()`; `publish_options jsonb NOT NULL DEFAULT '{}'`; `attempt_id uuid?`; `external_comment_id text?`; `comment_pending boolean NOT NULL DEFAULT false`; `unknown_reason text?` | post FK cascades; connection FK cascades (20261013000000); per-platform posting/status |
+| `post_platform_targets` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `post_id uuid NOT NULL`; `connection_id uuid NOT NULL`; `platform text NOT NULL`; `custom_caption text?`; `status text NOT NULL DEFAULT 'pending'`; `platform_post_id text?`; `platform_post_url text?`; `error_message text?`; `retry_count integer NOT NULL DEFAULT 0`; `published_at timestamptz?`; `created_at timestamptz NOT NULL DEFAULT now()`; `publish_options jsonb NOT NULL DEFAULT '{}'`; `attempt_id uuid?`; `external_comment_id text?`; `comment_pending boolean NOT NULL DEFAULT false`; `unknown_reason text?`; `thumbnail_status text NOT NULL DEFAULT 'not_requested'`; `thumbnail_error text?` | post FK cascades; connection FK cascades (20261013000000); per-platform posting/status |
 | `publishing_jobs` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `post_platform_target_id uuid NOT NULL`; `run_at timestamptz NOT NULL DEFAULT now()`; `attempts integer NOT NULL DEFAULT 0`; `max_attempts integer NOT NULL DEFAULT 3`; `status text NOT NULL DEFAULT 'pending'`; `locked_at timestamptz?`; `created_at timestamptz NOT NULL DEFAULT now()`; `lease_expires_at timestamptz?` | target FK cascades; queue and cron worker |
 | `publish_events` | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `target_id uuid NOT NULL`; `step text NOT NULL`; `status text NOT NULL`; `request_summary jsonb NOT NULL DEFAULT '{}'`; `response_summary jsonb NOT NULL DEFAULT '{}'`; `at timestamptz NOT NULL DEFAULT now()` | target FK cascades; per-step publisher audit history |
+| `publish_oauth_states` (local migration) | `id uuid PK NOT NULL DEFAULT gen_random_uuid()`; `user_id uuid NOT NULL`; `platform text NOT NULL`; `state_hash text NOT NULL UNIQUE`; `code_verifier_encrypted text NOT NULL`; `expires_at timestamptz NOT NULL`; `consumed_at timestamptz?`; `created_at timestamptz NOT NULL DEFAULT now()` | `user_id -> auth.users.id ON DELETE CASCADE`; server-only OAuth state, single-use and expiring |
 
 The migration-defined policy is owner-scoped for user data (including child
 rows through their parent), service-role writes for server-only billing and
@@ -102,7 +103,9 @@ rows through their parent), service-role writes for server-only billing and
 - RPCs: `increment_usage(uuid,date)`, `increment_title_usage(uuid,date)`,
   `activate_paymob_checkout(uuid,text,timestamptz,timestamptz)`,
   `get_pending_publishing_jobs(integer)`, `lock_publishing_job(uuid)`, and
-  `claim_next_publish_job()`.
+  `claim_next_publish_job()`. Pending publisher migrations add
+  `consume_publish_oauth_state(text,text)`, `claim_publish_job(uuid)`, and
+  `transition_publish_target(uuid,text[],text,jsonb,text,text,jsonb,jsonb)`.
 - Trigger functions: `set_updated_at()` on conversations, subscriptions,
   checkout sessions, platform connections, and publishing posts;
   `handle_new_user()` creates/updates a profile on `auth.users` insert.
@@ -122,9 +125,9 @@ rows through their parent), service-role writes for server-only billing and
   flow, but the real local test fails at Google with `redirect_uri_mismatch`;
   the required callback is `https://ubtosyddseunsqfufzzs.supabase.co/auth/v1/callback`.
   The signed-in Google account lacks access to project `contentforge-oauth`, so
-  its OAuth client cannot be edited from this account. Generated database types are
-  present at `types/database.ts`; they were generated from the replacement
-  project's Postgres schema and now typecheck. There are no
+  its OAuth client cannot be edited from this account. `types/database.ts`
+  contains the inspected base schema plus types for pending additive
+  migrations; it typechecks. There are no
   `supabase/functions` edge functions.
 - The cron migration schedules the database `pg_cron` job every minute to call
   `/api/publishing/process-jobs` using Vault secrets named
@@ -133,8 +136,9 @@ rows through their parent), service-role writes for server-only billing and
 ### Code references
 
 Database calls were inventoried across `app/`, `lib/`, `services/`, and
-`scripts/`. They touch all 14 tables above, the two safe views, and the six
-RPCs above. Important call sites include `services/generate.ts`,
+`scripts/`. They touch the 14 live base tables plus the local
+`publish_oauth_states` table, the two safe views, and the live and pending RPCs
+above. Important call sites include `services/generate.ts`,
 `services/publishing.ts`, `lib/auth/profile.ts`, `lib/billing/status.ts`,
 `app/api/providers/*`, `app/api/history/*`, `app/api/favorites/route.ts`,
 `app/api/billing/*`, and `app/api/publishing/*`.

@@ -25,6 +25,8 @@ type PostWithTargets = {
     comment_pending: boolean;
     unknown_reason: string | null;
     error_message: string | null;
+    thumbnail_status: string;
+    thumbnail_error: string | null;
     events: Array<{ id: string; step: string; status: string; at: string }>;
   }>;
 };
@@ -67,9 +69,9 @@ const PLATFORM_LABELS: Record<string, string> = {
 };
 
 /** Posts that are still moving through the queue and need live updates. */
-const isInFlight = (post: { status: string; targets: Array<{ status: string }> }) =>
+const isInFlight = (post: { status: string; targets: Array<{ status: string; thumbnail_status: string }> }) =>
   post.status === "publishing" ||
-  post.targets.some((target) => ["queued", "claimed", "uploading", "publishing", "commenting"].includes(target.status));
+  post.targets.some((target) => ["queued", "claimed", "uploading", "publishing", "commenting"].includes(target.status) || ["pending", "processing"].includes(target.thumbnail_status));
 
 export default function PublishingHistoryPage() {
   const { locale } = useI18n();
@@ -249,6 +251,8 @@ export default function PublishingHistoryPage() {
                         <Globe className="h-3 w-3" />
                       )}
                       {PLATFORM_LABELS[t.platform] ?? t.platform}
+                      {t.thumbnail_status === "succeeded" && <span className="ms-1 rounded-full bg-success/10 px-2 py-0.5 text-[10px] text-success">{locale === "ar" ? "الغلاف جاهز" : "Thumbnail set"}</span>}
+                      {t.thumbnail_status === "failed" && <span className="ms-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[10px] text-destructive" title={t.thumbnail_error ?? undefined}>{locale === "ar" ? "تعذر الغلاف" : "Thumbnail failed"}</span>}
                       {(t.status === "published" || t.status === "done") && t.platform_post_url && (
                         <a
                           href={t.platform_post_url}

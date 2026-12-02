@@ -14,7 +14,6 @@ import type { PublishState, UploadProgress } from "./types";
 
 const BACKOFF_MINUTES = [1, 5, 15];
 const YOUTUBE = new YouTubePublisher();
-const DEFAULT_FIRST_COMMENT = "https://codak.agency";
 
 type Target = {
   id: string; post_id: string; connection_id: string; platform: string;
@@ -23,6 +22,7 @@ type Target = {
   external_comment_id: string | null; unknown_reason: string | null;
   upload_session_encrypted: string | null; upload_offset: number;
   upload_total_bytes: number | null; upload_mime_type: string | null; publish_options: Record<string, unknown> | null;
+  thumbnail_status: string; thumbnail_error: string | null;
 };
 type Post = { id: string; media_url: string | null; media_type: string | null; base_caption: string | null; first_comment_text: string | null };
 
@@ -50,6 +50,25 @@ async function refreshPostStatus(postId: string) {
       : statuses.every((value) => value === "failed") ? "failed"
         : statuses.some((value) => value === "failed") ? "partially_failed" : "publishing";
   await supabase.from("publishing_posts").update({ status }).eq("id", postId);
+}
+
+async function applyYouTubeThumbnail(input: { targetId: string; videoId: string; thumbnailUrl: string; accessToken: string; job: { id: string; attempts: number; max_attempts: number } }) {
+  try {
+    await YOUTUBE.setThumbnail({ accessToken: input.accessToken, videoId: input.videoId, thumbnailUrl: input.thumbnailUrl });
+    await recordStep({ targetId: input.targetId, state: "published", step: "thumbnail", eventStatus: "succeeded", fields: { thumbnail_status: "succeeded", thumbnail_error: null } });
+    return false;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not set the YouTube thumbnail.";
+    const attempts = input.job.attempts + 1;
+    const retryable = error instanceof RetryablePublishError && attempts < input.job.max_attempts;
+    await recordStep({ targetId: input.targetId, state: "published", step: "thumbnail", eventStatus: retryable ? "retrying" : "failed", fields: { thumbnail_status: retryable ? "processing" : "failed", thumbnail_error: message } });
+    if (retryable) {
+      const minutes = BACKOFF_MINUTES[Math.min(attempts - 1, BACKOFF_MINUTES.length - 1)] ?? 15;
+      await releaseJob(input.job.id, "pending", new Date(Date.now() + minutes * 60_000), attempts);
+      return true;
+    }
+    return false;
+  }
 }
 
 export async function runNextStep(options: { jobId?: string } = {}) {
@@ -141,6 +160,23 @@ export async function runNextStep(options: { jobId?: string } = {}) {
   }
 
   if (row.platform_post_id) {
+      const existingOptions = row.publish_options ?? {};
+      if (
+        row.platform === "youtube" &&
+        (row.thumbnail_status === "pending" || row.thumbnail_status === "processing") &&
+        typeof existingOptions.thumbnailUrl === "string"
+      ) {
+        const retry = await applyYouTubeThumbnail({
+          targetId: row.id,
+          videoId: row.platform_post_id,
+          thumbnailUrl: existingOptions.thumbnailUrl,
+          accessToken,
+          job,
+        });
+        if (retry) {
+          return { claimed: true as const, jobId: job.id, result: "thumbnail_processing", externalPostId: row.platform_post_id };
+        }
+      }
       if (row.platform === "tiktok" && row.status === "published") {
         if (!connector?.getPublishStatus) throw new PermanentPublishError("The TikTok connector cannot check post processing status.", "STATUS_NOT_SUPPORTED");
         let publishStatus;
@@ -171,7 +207,13 @@ export async function runNextStep(options: { jobId?: string } = {}) {
       if (row.status === "commenting") {
         throw new UnknownPublishError("The first-comment request outcome is uncertain. It will not be repeated automatically.", "YOUTUBE_COMMENT_UNKNOWN");
       }
-      const comment = post.first_comment_text?.trim() || DEFAULT_FIRST_COMMENT;
+      const comment = post.first_comment_text?.trim() || "";
+      if (!comment) {
+        await transitionTarget({ targetId: row.id, expected: ["published"], next: "done", fields: { comment_pending: false, error_message: null }, step: "complete", eventStatus: "succeeded" });
+        await releaseJob(job.id, "done");
+        await refreshPostStatus(post.id);
+        return { claimed: true as const, jobId: job.id, result: "done", externalPostId: row.platform_post_id };
+      }
       await transitionTarget({ targetId: row.id, expected: ["published"], next: "commenting", fields: { comment_pending: true }, step: "first_comment", eventStatus: "started", requestSummary: { length: comment.length } });
       row.status = "commenting";
       let result: { externalCommentId: string };
@@ -201,6 +243,12 @@ export async function runNextStep(options: { jobId?: string } = {}) {
     const caption = row.custom_caption ?? post.base_caption ?? "";
     const mediaUrls = post.media_url?.split(",").map((url) => url.trim()).filter(Boolean) ?? [];
     const media = await Promise.all(mediaUrls.map((url) => mediaInputFromUrl(url)));
+    const thumbnailUrl = typeof rawOptions.thumbnailUrl === "string" ? rawOptions.thumbnailUrl : undefined;
+    const thumbnail = thumbnailUrl ? await mediaInputFromUrl(thumbnailUrl) : undefined;
+    const mediaValidation = getConnector(row.platform as PlatformName)!.validateMedia(media);
+    if (!mediaValidation.valid) {
+      throw new PermanentPublishError(mediaValidation.errors.join(" "), "MEDIA_NOT_SUPPORTED");
+    }
     if (row.status === "pending" || row.status === "queued") {
       await transitionTarget({ targetId: row.id, expected: [row.status], next: "claimed", fields: { attempt_id: randomUUID() }, step: "claim", eventStatus: "succeeded" });
       row.status = "claimed";
@@ -210,20 +258,20 @@ export async function runNextStep(options: { jobId?: string } = {}) {
     row.status = "publishing";
     let outcome;
     try {
-      outcome = await connector!.publish({ accessToken, accountId: connection.accountId, caption, media, options: rawOptions as never });
+      outcome = await connector!.publish({ accessToken, accountId: connection.accountId, caption, media, thumbnail, options: rawOptions as never });
     } catch (error) {
       if (isPublishingError(error) && error.code === "TOKEN_EXPIRED") throw new AuthExpiredPublishError(error.message, "AUTH_EXPIRED");
       if (isPublishingError(error) && !error.retryable) throw new PermanentPublishError(error.message, error.code);
       throw new UnknownPublishError("The platform's publish result is uncertain. Check the account before allowing a retry.", "SOCIAL_PUBLISH_UNKNOWN");
     }
     // TikTok's Content Posting API has no supported first-comment endpoint.
-    const comment = row.platform === "tiktok" ? "" : post.first_comment_text?.trim() || DEFAULT_FIRST_COMMENT;
+    const comment = row.platform === "tiktok" ? "" : post.first_comment_text?.trim() || "";
     try {
       await transitionTarget({
         targetId: row.id,
         expected: ["publishing"],
         next: "published",
-        fields: { platform_post_id: outcome.platformPostId, platform_post_url: outcome.platformPostUrl ?? null, published_at: outcome.publishedAt.toISOString(), comment_pending: Boolean(comment), error_message: null },
+        fields: { platform_post_id: outcome.platformPostId, platform_post_url: outcome.platformPostUrl ?? null, published_at: outcome.publishedAt.toISOString(), comment_pending: Boolean(comment), error_message: null, ...(thumbnail ? { thumbnail_status: "succeeded", thumbnail_error: null } : {}) },
         step: "publish",
         eventStatus: "succeeded",
         responseSummary: { externalPostId: outcome.platformPostId },
@@ -267,6 +315,12 @@ export async function runNextStep(options: { jobId?: string } = {}) {
     }
 
     const rawOptions = row.publish_options ?? {};
+    const mediaValidation = getConnector("youtube")!.validateMedia([
+      await mediaInputFromUrl(post.media_url!),
+    ]);
+    if (!mediaValidation.valid) {
+      throw new PermanentPublishError(mediaValidation.errors.join(" "), "MEDIA_NOT_SUPPORTED");
+    }
     const privacy = rawOptions.privacy === "public" || rawOptions.privacy === "unlisted" || rawOptions.privacy === "private" ? rawOptions.privacy : "private";
     if (privacy === "public" && process.env.YOUTUBE_PUBLIC_POSTS_CONFIRMED !== "true") {
       throw new PermanentPublishError("Public YouTube publishing is locked until the owner confirms it.", "PUBLIC_PUBLISH_CONFIRMATION_REQUIRED");
@@ -300,7 +354,7 @@ export async function runNextStep(options: { jobId?: string } = {}) {
       await releaseJob(job.id, "pending", new Date(Date.now() + 60_000));
       return { claimed: true as const, jobId: job.id, result: "uploading", offset: outcome.progress.nextOffset, totalBytes: outcome.progress.totalBytes };
     }
-    const comment = post.first_comment_text?.trim() || DEFAULT_FIRST_COMMENT;
+    const comment = post.first_comment_text?.trim() || "";
     try {
       await transitionTarget({
         targetId: row.id,
@@ -315,6 +369,11 @@ export async function runNextStep(options: { jobId?: string } = {}) {
       // YouTube has already created the video. Keep the target resumable so
       // the next run checks Google's session for the original video ID.
       throw new RetryablePublishError("YouTube accepted the video, but its result could not be saved. The next run will check the existing upload session.", "PUBLISH_RESULT_PERSISTENCE");
+    }
+    if (typeof rawOptions.thumbnailUrl === "string") {
+      await releaseJob(job.id, "pending", new Date(Date.now() + 15_000));
+      await refreshPostStatus(post.id);
+      return { claimed: true as const, jobId: job.id, result: "thumbnail_queued", externalPostId: outcome.externalPostId };
     }
     if (comment) {
       await releaseJob(job.id, "pending", new Date(Date.now() + 1000));

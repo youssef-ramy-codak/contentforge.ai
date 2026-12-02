@@ -14,7 +14,6 @@ import {
   Send,
   Sparkles,
   Trash2,
-  Video,
   Link2,
 } from "lucide-react";
 import { InstagramIcon as Instagram, FacebookIcon as Facebook, YoutubeIcon as Youtube, LinkedinIcon as Linkedin } from "@/components/icons/social";
@@ -49,6 +48,7 @@ type TikTokCreatorInfo = {
 
 type UploadedMedia = {
   url: string;
+  path: string;
   name: string;
   size: number;
   mimeType: string;
@@ -156,14 +156,17 @@ export default function ComposerPage() {
   const [tiktokConsent, setTiktokConsent] = React.useState(false);
   const [youtubeTitle, setYoutubeTitle] = React.useState("");
   const [youtubePrivacy, setYoutubePrivacy] = React.useState<"public" | "unlisted" | "private">("private");
-  const [firstCommentText, setFirstCommentText] = React.useState("https://codak.agency");
+  const [firstCommentText, setFirstCommentText] = React.useState("");
 
   // Upload state (carousel = multiple images, or a single image/video)
   const [media, setMedia] = React.useState<UploadedMedia[]>([]);
+  const [thumbnail, setThumbnail] = React.useState<UploadedMedia | null>(null);
+  const [thumbnailOffsetSeconds, setThumbnailOffsetSeconds] = React.useState(1);
   const [uploading, setUploading] = React.useState(false);
   const [uploadProgress, setUploadProgress] = React.useState(0);
   const [dragOver, setDragOver] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const thumbnailInputRef = React.useRef<HTMLInputElement>(null);
   // Track the in-flight XHR so a new selection aborts the old one and the
   // upload is cancelled if the user leaves the page (no silent hangs).
   const activeUploadRef = React.useRef<XMLHttpRequest | null>(null);
@@ -194,7 +197,7 @@ export default function ComposerPage() {
     };
   }, []);
 
-  const visibleCaption = (platform: PlatformName) => customCaptions[platform] ?? caption;
+  const visibleCaption = (platform: PlatformName) => customCaptions[platform]?.trim() || caption;
   const connectionFor = (platform: PlatformName) =>
     connections.find((c) => c.platform === platform && c.status === "active") ??
     connections.find((c) => c.platform === platform);
@@ -398,7 +401,7 @@ export default function ComposerPage() {
     if (!url || !anon) throw new UploadError(t("التخزين غير مهيأ", "Storage is not configured"), false);
 
     const safeName = file.name.replace(/[^\w.\-]+/g, "_");
-    const path = `${user.id}/${Date.now()}-${safeName}`;
+    const path = `${user.id}/${window.crypto.randomUUID()}-${safeName}`;
 
     // Never run two uploads at once: cancel the previous in-flight request.
     activeUploadRef.current?.abort();
@@ -426,6 +429,7 @@ export default function ComposerPage() {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve({
             url: `${url}/storage/v1/object/public/publishing-media/${path}`,
+            path,
             name: file.name,
             size: file.size,
             mimeType: file.type || "application/octet-stream",
@@ -513,6 +517,7 @@ export default function ComposerPage() {
     uploadBusyRef.current = true;
     setUploading(true);
     setUploadProgress(0);
+    const completedUploads: UploadedMedia[] = [];
     try {
       const durations = await Promise.all(list.map(async (file) => {
         if (!file.type.startsWith("video/")) return undefined;
@@ -551,21 +556,27 @@ export default function ComposerPage() {
         ));
         return;
       }
-      const uploaded: UploadedMedia[] = [];
       for (const [index, original] of list.entries()) {
         const file = await toJpegIfNeeded(original);
-        uploaded.push(await uploadWithRetry(file, durations[index]));
+        completedUploads.push(await uploadWithRetry(file, durations[index]));
       }
-      setMedia((prev) => {
-        // Replace on video or multi-image; append single image unless prev has a video
-        const hasVideoInPrev = prev.some((m) => m.kind === "video");
-        if (list.length > 1 || list[0]!.type.startsWith("video/") || hasVideoInPrev) {
-          return uploaded;
+      // A video and a carousel each stand alone. Remove replaced uploads from
+      // Storage so the user's media library does not fill with abandoned files.
+      const replacesExisting = list.length > 1 || list[0]!.type.startsWith("video/") || media.some((item) => item.kind === "video");
+      if (replacesExisting) {
+        if (media.length) await removeStoredMedia(media);
+        if (thumbnail) {
+          await removeStoredMedia([thumbnail]);
+          setThumbnail(null);
         }
-        return [...prev, ...uploaded];
-      });
+        setMedia(completedUploads);
+      } else {
+        setMedia((prev) => [...prev, ...completedUploads]);
+      }
       toast.success(t("تم رفع الملف", "Media uploaded"));
     } catch (err) {
+      // Remove files that completed before a later file in the same batch failed.
+      if (completedUploads.length) await removeStoredMedia(completedUploads);
       // Deliberate cancels (choosing a new file mid-upload) are not errors.
       if (!(err instanceof UploadError && err.cancelled)) {
         toast.error(err instanceof Error ? err.message : t("فشل الرفع", "Upload failed"));
@@ -580,6 +591,61 @@ export default function ComposerPage() {
     e.preventDefault();
     setDragOver(false);
     void onFilesSelected(e.dataTransfer.files);
+  }
+
+  async function removeStoredMedia(items: UploadedMedia[]) {
+    const paths = items.map((item) => item.path).filter(Boolean);
+    if (!paths.length) return;
+    const supabase = createClient();
+    const { error } = await supabase.storage.from("publishing-media").remove(paths);
+    if (error) {
+      toast.error(t("تعذر حذف الملف من التخزين؛ أزلناه من المنشور فقط.", "Could not delete the file from storage; it was removed from this post only."));
+    }
+  }
+
+  async function removeMediaAt(index: number) {
+    const item = media[index];
+    if (!item) return;
+    setMedia((current) => current.filter((_, currentIndex) => currentIndex !== index));
+    await removeStoredMedia([item]);
+    if (item.kind === "video" && thumbnail) {
+      setThumbnail(null);
+      await removeStoredMedia([thumbnail]);
+    }
+  }
+
+  async function clearMedia() {
+    const previousMedia = media;
+    setMedia([]);
+    await removeStoredMedia(previousMedia);
+    if (thumbnail) {
+      setThumbnail(null);
+      await removeStoredMedia([thumbnail]);
+    }
+  }
+
+  async function onThumbnailSelected(file?: File) {
+    if (!file) return;
+    if (!primaryMedia || primaryMedia.kind !== "video") {
+      toast.error(t("أضف فيديو أولاً", "Add a video first"));
+      return;
+    }
+    if (!["image/jpeg", "image/png"].includes(file.type) || file.size > 10 * 1024 * 1024) {
+      toast.error(t("الصورة المصغّرة يجب أن تكون JPG أو PNG وأقل من 10MB", "Thumbnail must be JPG or PNG and under 10MB"));
+      return;
+    }
+    setUploading(true);
+    setUploadProgress(0);
+    try {
+      const next = await uploadWithRetry(file);
+      if (thumbnail) await removeStoredMedia([thumbnail]);
+      setThumbnail(next);
+      toast.success(t("تم رفع الصورة المصغّرة", "Thumbnail uploaded"));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t("فشل رفع الصورة المصغّرة", "Thumbnail upload failed"));
+    } finally {
+      setUploading(false);
+    }
   }
 
   const togglePlatform = (platform: PlatformName) => {
@@ -668,7 +734,18 @@ export default function ComposerPage() {
                     allowStitch: tiktokAllowStitch,
                     consent: tiktokConsent,
                     videoDurationSeconds: primaryMedia?.durationSeconds,
+                    videoCoverTimestampMs: primaryMedia?.kind === "video" ? thumbnailOffsetSeconds * 1000 : undefined,
                   },
+                }
+              : {}),
+            ...(primaryMedia?.kind === "video" && publishable.includes("instagram")
+              ? { instagram: { thumbnailOffsetMs: thumbnailOffsetSeconds * 1000 } }
+              : {}),
+            ...(thumbnail && primaryMedia?.kind === "video"
+              ? {
+                  ...(publishable.includes("facebook") ? { facebook: { thumbnailUrl: thumbnail.url } } : {}),
+                  ...(publishable.includes("linkedin") ? { linkedin: { thumbnailUrl: thumbnail.url } } : {}),
+                  ...(publishable.includes("youtube") ? { youtube: { title: youtubeTitle.trim(), privacy: youtubePrivacy, thumbnailUrl: thumbnail.url } } : {}),
                 }
               : {}),
             ...(publishable.includes("youtube")
@@ -695,10 +772,11 @@ export default function ComposerPage() {
         ? t("تمت الجدولة بنجاح", "Post scheduled successfully")
         : t("تمت إضافة المنشور لطابور النشر؛ تابع حالته من السجل", "Post added to the publishing queue. Track its status in History."));
       setCaption("");
-      setFirstCommentText("https://codak.agency");
+      setFirstCommentText("");
       setSelectedPlatforms([]);
       setCustomCaptions({});
       setMedia([]);
+      setThumbnail(null);
       setShowSchedule(false);
       setTiktokPrivacyLevel("");
       setTiktokAllowComment(false);
@@ -718,6 +796,9 @@ export default function ComposerPage() {
     const conn = connectionFor(platform);
     return {
       caption: visibleCaption(platform),
+      ...(platform === "youtube"
+        ? { title: youtubeTitle.trim() || visibleCaption(platform).split(/\r?\n/, 1)[0]?.slice(0, 100) || "" }
+        : {}),
       mediaUrl: primaryMedia?.url ?? null,
       mediaType: isCarousel
         ? "carousel"
@@ -733,9 +814,22 @@ export default function ComposerPage() {
   };
 
   const timezone = "Africa/Cairo";
+  const cairoNow = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date()).map((part) => [part.type, part.value])
+  );
+  const scheduleDateMin = `${cairoNow.year}-${cairoNow.month}-${cairoNow.day}`;
+  const scheduleTimeMin = `${cairoNow.hour}:${cairoNow.minute}`;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
+    <div className="mx-auto max-w-6xl space-y-6 pb-8">
       {/* Header */}
       <div className="relative overflow-hidden rounded-3xl border border-border bg-card p-6 shadow-sm sm:p-8">
         <div
@@ -745,22 +839,44 @@ export default function ComposerPage() {
         <div className="relative z-10">
           <p className="inline-flex items-center gap-2 text-[0.7rem] font-semibold uppercase tracking-[0.2em] text-primary">
             <Sparkles className="h-3.5 w-3.5" />
-            Content Studio
+            {t("استوديو النشر", "Publishing Studio")}
           </p>
           <h1 className="mt-2 text-[1.75rem] font-bold tracking-tight sm:text-[2.2rem]">
-            {t("منشئ المحتوى", "Composer")}
+            {t("جهّز منشورك للنشر", "Prepare your post")}
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
             {t(
-              "ارفع ميديا، اكتب الكابشن، اختر المنصات، وانشر فوراً أو جدّوله.",
-              "Upload media, write your caption, pick platforms, and publish now or schedule."
+              "اختَر حساباتك، جهّز وصفاً مناسباً، راجع المعاينة، ثم انشر أو جدْول بوضوح.",
+              "Choose your accounts, tailor the description, review each preview, then publish or schedule with confidence."
             )}
           </p>
         </div>
       </div>
 
+      <ol aria-label={t("خطوات تجهيز المنشور", "Post preparation steps")} className="grid gap-3 sm:grid-cols-3">
+        {([
+          { icon: Globe, title: t("وجهات النشر", "Destinations"), detail: selectedPlatforms.length ? t(`${selectedPlatforms.length} منصات محددة`, `${selectedPlatforms.length} selected`) : t("اختر حساباتك", "Choose accounts"), complete: publishable.length > 0 },
+          { icon: ImagePlus, title: t("المحتوى", "Content"), detail: media.length ? t(`${media.length} ملفات مضافة`, `${media.length} media items`) : caption.trim() ? t("الوصف جاهز", "Description added") : t("أضف وصفاً أو ميديا", "Add a description or media"), complete: Boolean(media.length || caption.trim()) },
+          { icon: Clock, title: t("موعد النشر", "Timing"), detail: showSchedule ? t("حدد الوقت أدناه", "Set the time below") : t("انشر الآن أو اختر موعداً", "Publish now or schedule"), complete: Boolean(scheduleDate && scheduleTime) },
+        ]).map((step, index) => {
+          const Icon = step.icon;
+          return (
+            <li key={step.title} className="flex min-h-16 items-center gap-3 rounded-2xl border border-border/70 bg-card/70 px-4 py-3">
+              <span className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-xl", step.complete ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground")}>
+                <Icon aria-hidden="true" className="h-4 w-4" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-xs font-semibold">{index + 1}. {step.title}</span>
+                <span className="mt-0.5 block truncate text-xs text-muted-foreground">{step.detail}</span>
+              </span>
+              {step.complete && <Check aria-label={t("مكتمل", "Complete")} className="h-4 w-4 shrink-0 text-primary" />}
+            </li>
+          );
+        })}
+      </ol>
+
       <div className="grid gap-6 lg:grid-cols-[1.15fr_0.85fr]">
-        <div className="space-y-5">
+        <div className="space-y-5 lg:sticky lg:top-6 lg:self-start">
           {/* Upload zone */}
           <div className="rounded-3xl border border-border bg-card p-5">
             <h2 className="mb-3 text-sm font-semibold">
@@ -772,15 +888,24 @@ export default function ComposerPage() {
 
             {media.length === 0 ? (
               <div
+                role="button"
+                tabIndex={0}
+                aria-label={t("اختر صوراً أو فيديو للرفع", "Choose images or video to upload")}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setDragOver(true);
                 }}
                 onDragLeave={() => setDragOver(false)}
                 onDrop={onDrop}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
                 onClick={() => fileInputRef.current?.click()}
                 className={cn(
-                  "flex min-h-[160px] cursor-pointer flex-col items-center justify-center gap-3 rounded-3xl border-2 border-dashed p-8 text-center transition-all duration-300",
+                  "flex min-h-[160px] cursor-pointer flex-col items-center justify-center gap-3 rounded-3xl border-2 border-dashed p-8 text-center outline-none transition-all duration-200 focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2",
                   dragOver
                     ? "border-primary bg-primary/10 shadow-inner"
                     : "border-border/70 hover:border-primary/50 hover:bg-accent/40 hover:shadow-sm"
@@ -830,10 +955,10 @@ export default function ComposerPage() {
                       </div>
                       <button
                         type="button"
-                        onClick={() =>
-                          setMedia((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-destructive text-white shadow-sm transition-transform hover:scale-110"
+                        onClick={() => void removeMediaAt(idx)}
+                        disabled={uploading}
+                        aria-label={t(`إزالة ${m.name}`, `Remove ${m.name}`)}
+                        className="absolute -right-1.5 -top-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-destructive text-white shadow-sm transition-transform hover:scale-110 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                         title={t("إزالة", "Remove")}
                       >
                         <Trash2 className="h-3 w-3" />
@@ -846,6 +971,24 @@ export default function ComposerPage() {
                     </div>
                   ))}
                 </div>
+                {uploading && (
+                  <div role="status" aria-live="polite" className="space-y-1.5 rounded-xl border border-primary/20 bg-primary/5 p-3">
+                    <div className="flex items-center justify-between gap-3 text-xs">
+                      <span className="font-medium">{t("جاري رفع الميديا…", "Uploading media…")}</span>
+                      <span className="tabular-nums text-muted-foreground">{uploadProgress}%</span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={t("تقدم رفع الملف", "Media upload progress")}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={uploadProgress}
+                      className="h-1.5 overflow-hidden rounded-full bg-muted"
+                    >
+                      <div className="h-full rounded-full bg-primary transition-[width] duration-200" style={{ width: `${uploadProgress}%` }} />
+                    </div>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <p className="truncate text-xs text-muted-foreground">
                     {isCarousel
@@ -858,7 +1001,18 @@ export default function ComposerPage() {
                     variant="ghost"
                     size="sm"
                     className="h-7 rounded-lg text-xs"
-                    onClick={() => setMedia([])}
+                    disabled={uploading}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <ImagePlus className="mr-1.5 h-3.5 w-3.5" />
+                    {t("إضافة ميديا", "Add media")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 rounded-lg text-xs"
+                    disabled={uploading}
+                    onClick={() => void clearMedia()}
                   >
                     {t("إزالة الكل", "Clear all")}
                   </Button>
@@ -869,13 +1023,70 @@ export default function ComposerPage() {
               ref={fileInputRef}
               type="file"
               multiple
-              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm"
+              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm,video/x-matroska"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files) void onFilesSelected(e.target.files);
                 e.target.value = "";
               }}
             />
+            {primaryMedia?.kind === "video" && (
+              <div className="mt-4 space-y-3 rounded-2xl border border-border/70 bg-muted/20 p-4">
+                <div>
+                  <h3 className="text-sm font-semibold">{t("صورة الفيديو المصغّرة", "Video thumbnail")}</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    {t("اختياري: ارفع JPG/PNG لـ YouTube وFacebook وLinkedIn. Instagram وTikTok يختاران لقطة من الفيديو.", "Optional: upload a JPG/PNG for YouTube, Facebook, and LinkedIn. Instagram and TikTok select a frame from the video.")}
+                  </p>
+                </div>
+                {thumbnail && (
+                  <div className="flex items-center gap-3">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={thumbnail.url} alt={t("معاينة الصورة المصغّرة", "Thumbnail preview")} className="h-16 w-24 rounded-lg border object-cover" />
+                    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{thumbnail.name}</span>
+                    <Button type="button" variant="ghost" size="sm" disabled={uploading} onClick={() => { const old = thumbnail; setThumbnail(null); void removeStoredMedia([old]); }}>
+                      {t("إزالة", "Remove")}
+                    </Button>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button type="button" variant="outline" size="sm" disabled={uploading} onClick={() => thumbnailInputRef.current?.click()}>
+                    <ImagePlus className="mr-2 h-4 w-4" />
+                    {thumbnail ? t("استبدال الصورة", "Replace image") : t("رفع صورة مصغّرة", "Upload thumbnail")}
+                  </Button>
+                  <span className="text-xs text-muted-foreground">JPG / PNG · 10MB max</span>
+                </div>
+                {selectedPlatforms.some((platform) => platform === "instagram" || platform === "tiktok") && (
+                  <label className="block space-y-2">
+                    <span className="flex items-center justify-between gap-3 text-xs font-medium">
+                      <span>{t("اختيار لقطة الغلاف", "Choose cover frame")}</span>
+                      <span className="tabular-nums text-muted-foreground">{thumbnailOffsetSeconds}s</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(1, Math.min(60, Math.floor(primaryMedia.durationSeconds ?? 30)))}
+                      step={1}
+                      value={thumbnailOffsetSeconds}
+                      onChange={(event) => setThumbnailOffsetSeconds(Number(event.target.value))}
+                      className="w-full accent-primary"
+                    />
+                    <span className="block text-xs text-muted-foreground">
+                      {t("تُرسل اللقطة المختارة كموضع بالمللي ثانية إلى Instagram وTikTok.", "The selected frame position is sent in milliseconds to Instagram and TikTok.")}
+                    </span>
+                  </label>
+                )}
+                <input
+                  ref={thumbnailInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png"
+                  className="hidden"
+                  onChange={(event) => {
+                    void onThumbnailSelected(event.target.files?.[0]);
+                    event.target.value = "";
+                  }}
+                />
+              </div>
+            )}
           </div>
 
           {/* Platform selector */}
@@ -1064,7 +1275,7 @@ export default function ComposerPage() {
               <h2 className="text-sm font-semibold">{t("إعدادات YouTube", "YouTube settings")}</h2>
               <label className="block space-y-1.5">
                 <span className="flex items-center justify-between text-xs font-medium">
-                  {t("عنوان الفيديو", "Video title")}
+                  {t("عنوان YouTube", "YouTube title")}
                   <span className={cn("text-[0.65rem]", youtubeTitle.length > 100 ? "text-destructive" : "text-muted-foreground")}>
                     {youtubeTitle.length}/100
                   </span>
@@ -1073,9 +1284,12 @@ export default function ComposerPage() {
                   value={youtubeTitle}
                   maxLength={100}
                   onChange={(event) => setYoutubeTitle(event.target.value)}
-                  placeholder={t("اتركه فارغاً لاستخدام أول سطر من الكابشن", "Leave empty to use the first line of the caption")}
+                  placeholder={t("اكتب عنواناً دقيقاً وجذاباً (أو استخدم أول سطر من الوصف)", "Write a clear, compelling title (or use the first line of the description)")}
                   className="h-10 w-full rounded-xl border border-input bg-background px-3 text-sm"
                 />
+                <span className="block text-xs leading-relaxed text-muted-foreground">
+                  {t("اجعل الوصف أدناه مكتملاً حتى لو كان العنوان مختصراً.", "Keep the description below complete even when the title is short.")}
+                </span>
               </label>
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium">{t("الظهور", "Visibility")}</span>
@@ -1094,27 +1308,42 @@ export default function ComposerPage() {
 
           {/* Caption editor */}
           <div className="rounded-3xl border border-border bg-card p-5">
-            <h2 className="mb-4 text-sm font-semibold">{t("الكابشن", "Caption")}</h2>
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">{t("وصف المنشور", "Post description")}</h2>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t("اكتب نصاً واضحاً وجذاباً، وستظهر معاينته لكل منصة قبل النشر.", "Write a clear, engaging description and preview it for every selected platform.")}
+                </p>
+              </div>
+              <span className="shrink-0 rounded-full bg-muted px-2.5 py-1 text-[0.7rem] font-medium text-muted-foreground">
+                {caption.length} {t("حرف", "characters")}
+              </span>
+            </div>
             <Textarea
               value={caption}
               onChange={(e) => setCaption(e.target.value)}
-              placeholder={t("اكتب كابشن المنشور…", "Write your post caption…")}
+              placeholder={t("ابدأ بجملة تلفت الانتباه، ثم قدّم الفكرة بوضوح وأنهِ بدعوة مناسبة للتفاعل…", "Open with a strong hook, explain the idea clearly, and close with a natural call to action…")}
               className="min-h-[140px] resize-y rounded-2xl border-border/60 bg-background/50 p-4 text-sm leading-relaxed focus-visible:ring-primary/40"
             />
-            <label className="mt-5 block space-y-2">
-              <span className="block text-sm font-semibold">{t("التعليق الأول", "First comment")}</span>
-              <Textarea
-                value={firstCommentText}
-                maxLength={10000}
-                onChange={(event) => setFirstCommentText(event.target.value)}
-                placeholder="https://codak.agency"
-                aria-describedby="first-comment-help"
-                className="min-h-[72px] resize-y rounded-2xl border-border/60 bg-background/50 p-4 text-sm leading-relaxed focus-visible:ring-primary/40"
-              />
-              <span id="first-comment-help" className="block text-xs text-muted-foreground">
-                {t("سيُضاف رابط codak.agency هنا، ولن يُدرج في الكابشن.", "The codak.agency link goes here and is kept out of the caption.")}
-              </span>
-            </label>
+            <div className="mt-5 rounded-2xl border border-border/70 bg-muted/20 p-4">
+              <label className="block space-y-2">
+                <span className="flex items-center justify-between gap-3 text-sm font-semibold">
+                  <span>{t("التعليق الأول بعد النشر", "First comment after publishing")}</span>
+                  <span className="text-xs font-normal text-muted-foreground">{t("اختياري", "Optional")}</span>
+                </span>
+                <Textarea
+                  value={firstCommentText}
+                  maxLength={10000}
+                  onChange={(event) => setFirstCommentText(event.target.value)}
+                  placeholder={t("أضف رابطاً أو سؤالاً أو مورداً تريد تثبيته في أول تعليق…", "Add a link, question, or resource for the first comment…")}
+                  aria-describedby="first-comment-help"
+                  className="min-h-[76px] resize-y rounded-xl border-border/60 bg-background p-3 text-sm leading-relaxed focus-visible:ring-primary/40"
+                />
+                <span id="first-comment-help" className="block text-xs leading-relaxed text-muted-foreground">
+                  {t("يُنشر بعد نجاح المنشور حيث تسمح صلاحيات المنصة. TikTok لا يتيح نشر تعليق أول عبر واجهة التطبيق.", "Posted after the post succeeds where the platform permissions allow it. TikTok does not expose first-comment publishing through its API.")}
+                </span>
+              </label>
+            </div>
             {selectedPlatforms.length > 0 && (
               <div className="mt-3 flex flex-wrap gap-2">
                 {selectedPlatforms.map((p) => {
@@ -1157,7 +1386,7 @@ export default function ComposerPage() {
                       onChange={(e) =>
                         setCustomCaptions((prev) => ({ ...prev, [p]: e.target.value }))
                       }
-                      placeholder={t("كابشن مخصص (اختياري)", "Custom caption (optional)")}
+                      placeholder={t("اتركه فارغاً لاستخدام الوصف الأساسي", "Leave empty to use the main description")}
                       className="min-h-[80px] resize-y rounded-xl border-border/60 bg-background/50 p-3 text-sm"
                     />
                   </div>
@@ -1203,6 +1432,7 @@ export default function ComposerPage() {
                     <input
                       type="date"
                       value={scheduleDate}
+                      min={scheduleDateMin}
                       onChange={(e) => setScheduleDate(e.target.value)}
                       className="h-10 w-full rounded-xl border border-input bg-background px-3 text-sm"
                     />
@@ -1214,6 +1444,7 @@ export default function ComposerPage() {
                     <input
                       type="time"
                       value={scheduleTime}
+                      min={scheduleDate === scheduleDateMin ? scheduleTimeMin : undefined}
                       onChange={(e) => setScheduleTime(e.target.value)}
                       className="h-10 w-full rounded-xl border border-input bg-background px-3 text-sm"
                     />
@@ -1222,7 +1453,7 @@ export default function ComposerPage() {
               ) : null}
               {showSchedule && timezone && (
                 <p className="text-[0.65rem] text-muted-foreground">
-                  {t(`المنطقة الزمنية: ${timezone}`, `Timezone: ${timezone}`)}
+                  {t("كل الأوقات بتوقيت القاهرة (Africa/Cairo)", "All times are Cairo time (Africa/Cairo)")}
                 </p>
               )}
 
@@ -1253,9 +1484,10 @@ export default function ComposerPage() {
                   type="button"
                   variant="outline"
                   onClick={() => setShowSchedule(!showSchedule)}
-                  className={cn("h-12 rounded-xl", showSchedule && "border-primary text-primary")}
+                  className={cn("h-12 gap-2 rounded-xl px-4", showSchedule && "border-primary text-primary")}
                 >
                   <Clock className="h-4 w-4" />
+                  {showSchedule ? t("إلغاء الجدولة", "Cancel schedule") : t("جدولة لوقت لاحق", "Schedule for later")}
                 </Button>
               </div>
 

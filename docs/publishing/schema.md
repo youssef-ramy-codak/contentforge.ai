@@ -25,12 +25,15 @@ tables, RLS on every table, and owner policies that follow target/event rows
 through their parent post. Only `publish_events` is client-readable; writes and
 all publishing jobs are service-role-only.
 
-The current local migration also adds `upload_session_encrypted text?`,
-`upload_offset bigint NOT NULL DEFAULT 0`, `upload_total_bytes bigint?`, and
-`upload_mime_type text?` to `post_platform_targets`, plus the
-`publish_oauth_states` table. OAuth states are hashed, single-use, expire, and
-store an encrypted PKCE verifier. These additions are local code until the new
-migration is pushed; they are not part of the previously inspected live schema.
+Local migrations after the inspected live schema add
+`upload_session_encrypted text?`, `upload_offset bigint NOT NULL DEFAULT 0`,
+`upload_total_bytes bigint?`, `upload_mime_type text?`, and thumbnail status
+columns to `post_platform_targets`, plus the `publish_oauth_states` table.
+OAuth states are hashed, single-use, expire, and store an encrypted PKCE
+verifier. These additive changes remain local until their migrations are
+applied to the replacement project. The live base has 14 tables; the pending
+OAuth-state migration adds one more table with RLS enabled and service-role-only
+write access.
 
 ## Queue and event flow
 
@@ -49,11 +52,20 @@ migration is pushed; they are not part of the previously inspected live schema.
   requested daily 21:00 Cairo schedule (it has hourly precision); avoid relying
   on it for that schedule.
 
-## New additive migration
+## Additive migrations awaiting application
 
-`20261203000000_youtube_publish_safety.sql` adds only the resumable upload
-metadata, single-use PKCE OAuth states, and transaction-safe target
-transition/claim functions. It does not rename or drop columns from any
-existing publishing table. The new worker enables YouTube only; other
-connectors remain unavailable in the safe worker until their platform flows are
-implemented and verified end to end.
+- `20261202000002_youtube_publish_safety.sql` adds resumable upload metadata,
+  single-use PKCE OAuth states, and transaction-safe target transition/claim
+  functions.
+- `20261202000003_social_publish_platforms.sql` extends the allowed platform
+  values to Threads while retaining all existing platforms.
+- `20261202000004_publishing_media_delete_policy.sql` adds owner-scoped media
+  deletion for replaced or abandoned uploads.
+- `20261202000005_publishing_video_thumbnails.sql` adds thumbnail status/error
+  columns and extends the atomic transition RPC to record thumbnail outcomes.
+
+These migrations only add capabilities or allowed values; they do not rename
+or drop existing publishing-table columns. Local worker code supports the
+configured Facebook, Instagram, Threads, TikTok, YouTube, and LinkedIn flows;
+provider app reviews and live account verification are still required before
+calling those integrations production-ready.

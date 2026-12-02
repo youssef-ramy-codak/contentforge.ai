@@ -239,6 +239,7 @@ export class TikTokConnector implements PlatformConnector {
           disable_duet: !options.allowDuet,
           disable_comment: !options.allowComment,
           disable_stitch: !options.allowStitch,
+          ...(Number.isInteger(options.videoCoverTimestampMs) ? { video_cover_timestamp_ms: options.videoCoverTimestampMs } : {}),
         },
         source_info: {
           source: "FILE_UPLOAD",

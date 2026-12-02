@@ -48,6 +48,7 @@ export interface TikTokPublishOptions {
   allowStitch: boolean;
   consent: true;
   videoDurationSeconds?: number;
+  videoCoverTimestampMs?: number;
 }
 
 export type YouTubePrivacy = "public" | "unlisted" | "private";
@@ -59,14 +60,18 @@ export interface YouTubePublishOptions {
 }
 
 export interface PlatformPublishOptions {
+  instagram?: { thumbnailOffsetMs?: number };
+  facebook?: { thumbnailUrl?: string };
   tiktok?: TikTokPublishOptions;
-  youtube?: YouTubePublishOptions;
+  youtube?: YouTubePublishOptions & { thumbnailUrl?: string };
+  linkedin?: { thumbnailUrl?: string };
 }
 
 export interface PublishParams {
   accessToken: string;
   caption: string;
   media?: MediaInput[];
+  thumbnail?: MediaInput;
   accountId: string;
   options?: PlatformPublishOptions;
 }

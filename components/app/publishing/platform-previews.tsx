@@ -13,9 +13,11 @@ import {
   MoreHorizontal,
   Repeat2,
 } from "lucide-react";
+import { ThreadsIcon } from "@/components/icons/threads";
 
 export type PreviewData = {
   caption: string;
+  title?: string;
   mediaUrl: string | null;
   mediaType: "image" | "video" | "carousel" | "text_only";
   accountName: string;
@@ -190,6 +192,7 @@ export function TikTokPreview({ data }: { data: PreviewData }) {
 
 /* -------------------------------- YouTube -------------------------------- */
 export function YouTubePreview({ data }: { data: PreviewData }) {
+  const title = data.title?.trim() || data.caption.split(/\r?\n/, 1)[0]?.slice(0, 100) || "Your video title…";
   return (
     <div className="mx-auto w-full max-w-[260px] overflow-hidden rounded-2xl bg-card shadow-md">
       <div className="relative aspect-video w-full overflow-hidden bg-muted">
@@ -202,13 +205,43 @@ export function YouTubePreview({ data }: { data: PreviewData }) {
         <Avatar src={data.accountAvatar} className="h-7 w-7 rounded-full" />
         <div className="min-w-0">
           <p className="line-clamp-2 text-[0.65rem] font-semibold leading-snug">
-            {data.caption.slice(0, 90) || "Your video title…"}
+            {title}
           </p>
           <p className="mt-1 text-[0.55rem] text-muted-foreground">
             {data.accountName || "Your Channel"}
           </p>
           <p className="text-[0.55rem] text-muted-foreground">12K views · 2 days ago</p>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------- Threads -------------------------------- */
+export function ThreadsPreview({ data }: { data: PreviewData }) {
+  return (
+    <div className="mx-auto w-full max-w-[280px] overflow-hidden rounded-2xl border border-border bg-card shadow-md">
+      <div className="flex items-center gap-2.5 px-3.5 pt-3.5">
+        <Avatar src={data.accountAvatar} className="h-9 w-9 rounded-full" />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-xs font-semibold">{data.accountName || "your.username"}</p>
+          <p className="text-[0.6rem] text-muted-foreground">{data.locale === "ar" ? "الآن" : "now"}</p>
+        </div>
+        <ThreadsIcon aria-hidden="true" className="h-4 w-4 text-foreground" />
+      </div>
+      <p dir={data.locale === "ar" ? "rtl" : "ltr"} className="whitespace-pre-wrap px-3.5 py-3 text-xs leading-relaxed text-foreground/90">
+        {clampCaption(data.caption || (data.locale === "ar" ? "اكتب منشورك…" : "Write a post…"), 500)}
+      </p>
+      {data.mediaUrl && (
+        <div className="mx-3.5 mb-3 aspect-[4/3] overflow-hidden rounded-xl bg-muted">
+          <Media data={data} className="h-full w-full" />
+        </div>
+      )}
+      <div className="flex items-center gap-4 border-t border-border/60 px-3.5 py-2.5 text-muted-foreground">
+        <Heart aria-label={data.locale === "ar" ? "إعجاب" : "Like"} className="h-4 w-4" />
+        <MessageCircle aria-label={data.locale === "ar" ? "رد" : "Reply"} className="h-4 w-4" />
+        <Repeat2 aria-label={data.locale === "ar" ? "إعادة نشر" : "Repost"} className="h-4 w-4" />
+        <Send aria-label={data.locale === "ar" ? "مشاركة" : "Share"} className="h-4 w-4" />
       </div>
     </div>
   );
@@ -268,6 +301,8 @@ export function PlatformPreview({
       return <TikTokPreview data={data} />;
     case "youtube":
       return <YouTubePreview data={data} />;
+    case "threads":
+      return <ThreadsPreview data={data} />;
     case "linkedin":
       return <LinkedInPreview data={data} />;
     default:

@@ -98,20 +98,17 @@ export async function POST(request: Request) {
     return jsonError("One or more selected platforms are not supported", 400);
   }
   const platforms = [...new Set(platformValues as PlatformName[])];
-  const stripCampaignLink = (value: string) => value.replace(/https?:\/\/(?:www\.)?codak\.agency\/?/gi, "").trim();
-  const baseCaption = stripCampaignLink(typeof body.baseCaption === "string" ? body.baseCaption : "");
-  let firstCommentText = typeof body.firstCommentText === "string" && body.firstCommentText.trim()
+  const baseCaption = typeof body.baseCaption === "string" ? body.baseCaption.trim() : "";
+  const firstCommentText = typeof body.firstCommentText === "string"
     ? body.firstCommentText.trim()
-    : "https://codak.agency";
-  if (!/https:\/\/(?:www\.)?codak\.agency(?:\/|\b)/i.test(firstCommentText)) {
-    firstCommentText = `https://codak.agency\n${firstCommentText}`;
-  }
+    : "";
   if (firstCommentText.length > 10_000) return jsonError("First comment cannot exceed 10,000 characters", 400);
   const customCaptions = isRecord(body.customCaptions) ? body.customCaptions : {};
   const captions = new Map(
     platforms.map((platform) => {
       const custom = customCaptions[platform];
-      const caption = stripCampaignLink(typeof custom === "string" ? custom : baseCaption);
+      const override = typeof custom === "string" ? custom.trim() : "";
+      const caption = override || baseCaption;
       return [platform, caption] as const;
     })
   );
@@ -216,20 +213,53 @@ export async function POST(request: Request) {
     ) {
       return jsonError("Choose TikTok privacy settings and confirm consent before publishing", 400);
     }
+    if (options.videoCoverTimestampMs != null && (!Number.isInteger(options.videoCoverTimestampMs) || options.videoCoverTimestampMs < 0 || options.videoCoverTimestampMs > options.videoDurationSeconds * 1000)) {
+      return jsonError("TikTok cover frame must be within the video duration", 400);
+    }
   }
 
-  let youtubeOptions: { title?: string; privacy: "public" | "unlisted" | "private" } | undefined;
+  let youtubeOptions: { title?: string; privacy: "public" | "unlisted" | "private"; thumbnailUrl?: string } | undefined;
   if (platforms.includes("youtube") && isRecord(publishOptions.youtube)) {
-    const { title, privacy } = publishOptions.youtube as { title?: unknown; privacy?: unknown };
+    const { title, privacy, thumbnailUrl } = publishOptions.youtube as { title?: unknown; privacy?: unknown; thumbnailUrl?: unknown };
     if (title != null && typeof title !== "string") return jsonError("YouTube title is invalid", 400);
     if (privacy != null && privacy !== "public" && privacy !== "unlisted" && privacy !== "private") {
       return jsonError("YouTube visibility is invalid", 400);
     }
     const cleanTitle = typeof title === "string" ? title.replace(/\s+/g, " ").trim() : "";
     if (cleanTitle.length > 100) return jsonError("YouTube title cannot exceed 100 characters", 400);
-    youtubeOptions = { ...(cleanTitle ? { title: cleanTitle } : {}), privacy: privacy ?? "private" };
+    if (thumbnailUrl != null && typeof thumbnailUrl !== "string") return jsonError("YouTube thumbnail URL is invalid", 400);
+    youtubeOptions = { ...(cleanTitle ? { title: cleanTitle } : {}), privacy: privacy ?? "private", ...(typeof thumbnailUrl === "string" ? { thumbnailUrl } : {}) };
     if (youtubeOptions.privacy === "public" && process.env.YOUTUBE_PUBLIC_POSTS_CONFIRMED !== "true") {
       return jsonError("Public YouTube posts are locked until the owner confirms the live test.", 409);
+    }
+  }
+
+  if (publishOptions.instagram?.thumbnailOffsetMs != null && (!Number.isInteger(publishOptions.instagram.thumbnailOffsetMs) || publishOptions.instagram.thumbnailOffsetMs < 0 || publishOptions.instagram.thumbnailOffsetMs > 60_000)) {
+    return jsonError("Instagram cover frame must be between 0 and 60 seconds", 400);
+  }
+  const thumbnailOptions = [publishOptions.facebook, publishOptions.linkedin, publishOptions.youtube]
+    .filter((value): value is { thumbnailUrl?: string } => Boolean(value?.thumbnailUrl))
+    .map((value) => value.thumbnailUrl!);
+  if (thumbnailOptions.length) {
+    if (mediaType !== "video") {
+      return jsonError("A custom thumbnail can only be used once on a video post", 400);
+    }
+    if (thumbnailOptions.some((url) => !/^https:\/\//i.test(url) || !["image/jpeg", "image/png"].includes(guessMimeType(url)))) {
+      return jsonError("Custom thumbnails must be JPEG or PNG files", 400);
+    }
+    const safeThumbs = await Promise.all(thumbnailOptions.map((url) => validateMediaUrl(url, user.id)));
+    if (safeThumbs.some((safe) => !safe)) return jsonError("Thumbnail must be uploaded to your ContentForge storage first", 400);
+    const thumbnailChecks = await Promise.all(thumbnailOptions.map(async (url) => {
+      try {
+        const response = await fetch(url, { method: "HEAD", redirect: "manual", cache: "no-store" });
+        const type = response.headers.get("content-type")?.split(";")[0]?.trim();
+        const size = Number(response.headers.get("content-length"));
+        return response.ok && response.status < 300 && (type === "image/jpeg" || type === "image/png") && Number.isFinite(size) && size > 0 && size <= 10 * 1024 * 1024;
+      } catch { return false; }
+    }));
+    if (thumbnailChecks.some((valid) => !valid)) return jsonError("Thumbnail must be a JPEG or PNG under 10MB", 400);
+    if (!platforms.some((platform) => platform === "facebook" || platform === "linkedin" || platform === "youtube")) {
+      return jsonError("The selected platforms do not accept uploaded thumbnails", 400);
     }
   }
 
@@ -282,6 +312,13 @@ export async function POST(request: Request) {
       row.publish_options = publishOptions.tiktok;
     } else if (platform === "youtube" && youtubeOptions) {
       row.publish_options = youtubeOptions;
+    } else if (platform === "instagram" && publishOptions.instagram) {
+      row.publish_options = publishOptions.instagram;
+    } else if ((platform === "facebook" || platform === "linkedin") && publishOptions[platform]) {
+      row.publish_options = publishOptions[platform];
+    }
+    if ((platform === "facebook" || platform === "linkedin" || platform === "youtube") && isRecord(row.publish_options) && typeof row.publish_options.thumbnailUrl === "string") {
+      row.thumbnail_status = "pending";
     }
     return row;
   });

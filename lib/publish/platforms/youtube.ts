@@ -78,6 +78,49 @@ function videoTitle(ctx: PublishContext): string {
 }
 
 export class YouTubePublisher implements Publisher {
+  async setThumbnail(input: { accessToken: string; videoId: string; thumbnailUrl: string }): Promise<void> {
+    let url: URL;
+    try { url = new URL(input.thumbnailUrl); } catch { throw new PermanentPublishError("The YouTube thumbnail URL is invalid.", "THUMBNAIL_URL_INVALID"); }
+    if (url.protocol !== "https:" || url.username || url.password || url.hostname === "localhost" || url.hostname.endsWith(".local")) {
+      throw new PermanentPublishError("The YouTube thumbnail must use a public HTTPS URL.", "THUMBNAIL_URL_UNSAFE");
+    }
+    let source: Response;
+    try { source = await fetch(url, { redirect: "manual", cache: "no-store" }); }
+    catch { throw new RetryablePublishError("Could not read the uploaded YouTube thumbnail.", "THUMBNAIL_READ"); }
+    if (!source.ok || source.status >= 300) throw new PermanentPublishError(`Thumbnail source returned HTTP ${source.status}.`, "THUMBNAIL_SOURCE_INVALID");
+    const contentType = source.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    if (!(contentType === "image/jpeg" || contentType === "image/png") || bytes.byteLength === 0 || bytes.byteLength > 10 * 1024 * 1024) {
+      throw new PermanentPublishError("YouTube thumbnail must be a JPEG or PNG under 10 MB.", "THUMBNAIL_INVALID");
+    }
+    let ready = false;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const statusResponse = await fetch(`${API_URL}/videos?part=processingDetails&id=${encodeURIComponent(input.videoId)}`, {
+        headers: { Authorization: `Bearer ${input.accessToken}` },
+      });
+      if (!statusResponse.ok) await throwApiError(statusResponse);
+      const status = await parseJson<{ items?: Array<{ processingDetails?: { processingStatus?: string } }> }>(statusResponse);
+      const processingStatus = status?.items?.[0]?.processingDetails?.processingStatus;
+      if (processingStatus === "succeeded") { ready = true; break; }
+      if (processingStatus === "failed") throw new PermanentPublishError("YouTube could not process this video, so its thumbnail was not set.", "YOUTUBE_VIDEO_PROCESSING_FAILED");
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (!ready) throw new RetryablePublishError("YouTube is still processing the video; the thumbnail will be retried.", "THUMBNAIL_PROCESSING");
+    const response = await fetch(`${UPLOAD_URL.replace("/videos", "/thumbnails/set")}?videoId=${encodeURIComponent(input.videoId)}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${input.accessToken}`, "Content-Type": contentType, "Content-Length": String(bytes.byteLength) },
+      body: bytes,
+    });
+    if (!response.ok) {
+      const body = await parseJson<ApiErrorBody>(response);
+      const reason = body?.error?.errors?.[0]?.reason;
+      if (response.status === 429 || response.status >= 500 || reason === "processingFailure") {
+        throw new RetryablePublishError(body?.error?.message ?? "YouTube is still processing the video thumbnail.", "THUMBNAIL_RETRYABLE");
+      }
+      throw new PermanentPublishError(body?.error?.message ?? `YouTube rejected the thumbnail (${response.status}).`, "THUMBNAIL_REJECTED");
+    }
+  }
+
   async publish(ctx: PublishContext, progress: UploadProgress | null): Promise<UploadStepResult> {
     const metadata = {
       snippet: {

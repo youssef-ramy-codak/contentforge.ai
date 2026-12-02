@@ -259,12 +259,18 @@ export class FacebookConnector implements PlatformConnector {
       `${GRAPH_BASE}/${API_VERSION}/${params.accountId}/videos`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          file_url: mediaUrl,
-          description: caption ?? "",
-          access_token: params.accessToken,
-        }),
+        body: await (async () => {
+          const form = new FormData();
+          form.set("file_url", mediaUrl);
+          form.set("description", caption ?? "");
+          form.set("access_token", params.accessToken);
+          if (params.thumbnail?.url) {
+            const thumb = await fetch(params.thumbnail.url);
+            if (!thumb.ok) throw new PublishingError("MEDIA_INVALID", "Could not read the uploaded Facebook thumbnail.");
+            form.set("thumb", new Blob([await thumb.arrayBuffer()], { type: params.thumbnail.mimeType }), params.thumbnail.fileName);
+          }
+          return form;
+        })(),
       }
     );
     const json = (await res.json().catch(() => ({}))) as { id?: string; error?: unknown };

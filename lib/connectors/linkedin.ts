@@ -156,7 +156,7 @@ export class LinkedInConnector implements PlatformConnector {
         media: { id: assetId, altText: params.caption.slice(0, 500) },
       };
     } else if (media && media.mimeType.startsWith("video/")) {
-      const videoUrn = await this.uploadVideo(media, params.accessToken, author);
+      const videoUrn = await this.uploadVideo(media, params.accessToken, author, params.thumbnail);
       basePost.content = {
         media: { id: videoUrn },
       };
@@ -262,7 +262,8 @@ export class LinkedInConnector implements PlatformConnector {
   private async uploadVideo(
     media: MediaInput,
     accessToken: string,
-    ownerUrn: string
+    ownerUrn: string,
+    thumbnail?: MediaInput
   ): Promise<string> {
     const buffer =
       media.buffer ?? Buffer.from(await (await fetch(media.url!)).arrayBuffer());
@@ -280,13 +281,14 @@ export class LinkedInConnector implements PlatformConnector {
           owner: ownerUrn,
           fileSizeBytes: buffer.length,
           uploadCaptions: false,
-          uploadThumbnail: false,
+          uploadThumbnail: Boolean(thumbnail?.url),
         },
       }),
     });
     const initJson = (await initRes.json().catch(() => ({}))) as {
       value?: {
         video?: string;
+        thumbnailUploadUrl?: string;
         uploadInstructions?: Array<{ uploadUrl: string; firstByte: number; lastByte: number }>;
       };
       error?: unknown;
@@ -317,6 +319,22 @@ export class LinkedInConnector implements PlatformConnector {
         );
       }
       partIds.push(etag);
+    }
+
+    if (thumbnail?.url && initJson.value.thumbnailUploadUrl) {
+      const thumbnailRes = await fetch(thumbnail.url);
+      if (!thumbnailRes.ok) throw new PublishingError("MEDIA_INVALID", "Could not read the uploaded LinkedIn thumbnail.");
+      const uploadRes = await fetch(initJson.value.thumbnailUploadUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream", "media-type-family": "STILLIMAGE" },
+        body: toBodyInit(Buffer.from(await thumbnailRes.arrayBuffer())),
+      });
+      if (!uploadRes.ok) {
+        const body = (await uploadRes.json().catch(() => ({}))) as { error?: unknown };
+        throw fromApiError(uploadRes.status, body);
+      }
+    } else if (thumbnail?.url) {
+      throw new PublishingError("PLATFORM", "LinkedIn did not return a thumbnail upload URL.");
     }
 
     const finalizeRes = await fetch(`${API_URL}/rest/videos?action=finalizeUpload`, {

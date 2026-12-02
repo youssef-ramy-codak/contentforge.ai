@@ -192,6 +192,10 @@ export class InstagramConnector implements PlatformConnector {
     if (isVideo) {
       containerBody.media_type = "REELS"; // Reels via Graph API; feed video uses VIDEO type
       if (media.url) containerBody.video_url = media.url;
+      const thumbnailOffsetMs = params.options?.instagram?.thumbnailOffsetMs;
+      if (Number.isInteger(thumbnailOffsetMs) && thumbnailOffsetMs! >= 0) {
+        containerBody.thumb_offset = String(thumbnailOffsetMs);
+      }
     } else if (media.url) {
       containerBody.image_url = media.url;
     }

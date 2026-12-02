@@ -1,0 +1,2 @@
+alter table public.billing_checkout_sessions
+add constraint billing_checkout_sessions_paymob_transaction_id_key unique (paymob_transaction_id);

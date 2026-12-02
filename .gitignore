@@ -1,0 +1,18 @@
+node_modules
+.next
+
+# Freebuff desktop app local data (SQLite DB with page snapshots)
+.freebuff/
+desktop.db*
+
+# Local dev logs
+*.log
+
+# Windows reserved filename issue
+nul
+
+# Environment files (secrets) - never commit
+.env
+.env.*
+!.env.example
+*.tsbuildinfo

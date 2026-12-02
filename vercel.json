@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/publishing/process-jobs",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}
